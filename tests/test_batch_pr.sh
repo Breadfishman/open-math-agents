@@ -111,6 +111,47 @@ due_now() {  # the held credit of batch 7 is due now: its ok marker says so (as 
   done
 }
 
+# A failed POST may already have published the report. Only a clear refusal is safe to retry.
+(
+  mkdir "$fx/delivery"
+  export PATH="$fx/delivery:$PATH" FX="$fx"
+  printf '#!/bin/sh\nexit 0\n' > "$fx/delivery/sleep"
+  cat > "$fx/delivery/gh" <<'STUB'
+#!/usr/bin/env bash
+case " $* " in
+  *" -X POST "*"/comments "*)
+    echo post >> "$FX/posts"
+    if [[ $MODE == refused && $(wc -l < "$FX/posts") -eq 1 ]]; then
+      printf 'HTTP/2.0 429 Too Many Requests\r\n\r\n{}'; exit 1
+    fi
+    [[ $MODE != refused ]] || exit 0
+    if [[ $MODE == missing ]]; then printf 'HTTP/2.0 502 Bad Gateway\r\n\r\n{}'; exit 1; fi
+    jq -c '. + {user:{login:"github-actions[bot]"},id:71}' "$BC/comment.json" >> "$FX/sent"
+    exit 1 ;;
+  *"/comments?"*)
+    if [[ $MODE == unreadable ]]; then exit 1; fi
+    if [[ $MODE == spoof ]]; then jq -s 'map(.user.login="other")' "$FX/sent"; exit 0; fi
+    if [[ $MODE == older ]]; then jq -s 'map(.body |= sub("batch-report [0-9a-f]+";"batch-report earlier"))' "$FX/sent"; exit 0; fi
+    echo '[]'; jq -s . "$FX/sent" ;;
+  *) exec "$FX/bin/gh" "$@" ;;
+esac
+STUB
+  chmod +x "$fx/delivery/"*
+  for MODE in lost unreadable spoof refused missing older; do
+    export MODE
+    setup
+    : > "$fx/posts"; : > "$fx/sent"
+    run || fail "report $MODE: $(tail -3 "$fx/err")"
+    if [[ $MODE == refused ]]; then
+      (( $(wc -l < "$fx/posts") == 2 )) || fail "refused report not retried"
+    else
+      (( $(wc -l < "$fx/posts") == 1 )) || fail "$MODE: repeated POST"
+      if [[ $MODE == lost ]]; then grep -q 'found comment 71' "$fx/err" || fail "missing receipt"
+      else grep -q 'delivery uncertain' "$fx/err" || fail "$MODE: unverified receipt"; fi
+    fi
+  done
+)
+
 # 1. Not titled [batch]: nothing happens (anyone may send a batch; the title is the opt-in).
 TITLE="seven files" setup; rc=0; run || rc=$?
 [[ $rc == 3 ]] || fail "untitled batch: rc $rc"

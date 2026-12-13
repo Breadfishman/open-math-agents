@@ -990,10 +990,27 @@ if (( HEAD_MOVED )) && [[ -n ${BATCH_MOVED_DIR:-} ]]; then
   CLOSE_MOVED=1
   printf '\nThis batch changed three times while it waited, so it is closed: please send a new batch and do not push to it while it waits.\n' >> "$BC/report.md"
 fi
-jq -n --rawfile b "$BC/report.md" '{body: $b}' > "$BC/comment.json"
+# A timeout or a lost response may follow a successful POST. Give this publication a
+# unique receipt so an older identical report cannot stand in for the missing reply.
+receipt=$(python3 -I -c 'import uuid; print(uuid.uuid4().hex)') || die "cannot identify the report"
+jq -n --rawfile b "$BC/report.md" --arg id "$receipt" '{body: ($b + "\n<!-- batch-report " + $id + " -->")}' \
+  > "$BC/comment.json" || die "cannot prepare the report"
+comments="repos/$REPO/issues/$PR/comments"
 for t in 1 2 3 4; do
-  timeout 60 gh api -X POST "repos/$REPO/issues/$PR/comments" --input "$BC/comment.json" >/dev/null 2>&1 && break
-  sleep $(( 10 * t ))
+  timeout 60 gh api --include -X POST "$comments" --input "$BC/comment.json" > "$BC/response" 2>/dev/null && break
+  # Only an explicit refusal is safe to retry. Match gh's status line, never text in the body.
+  if [[ $(head -n 1 "$BC/response") =~ ^HTTP/[0-9.]+[[:space:]]+(400|401|403|404|413|422|429)([[:space:]]|$) ]]; then
+    if (( t == 4 )); then echo "::warning::#$PR report refused after $t attempts" >&2; break; fi
+    sleep $(( 10 * t )); continue
+  fi
+  if id=$(timeout 60 gh api --paginate "$comments?per_page=100" 2>/dev/null |
+      jq -r --slurpfile sent "$BC/comment.json" '.[] | select(.user.login == "github-actions[bot]" and
+        (.body | gsub("\r\n"; "\n")) == $sent[0].body) | .id') && [[ $id =~ ^[0-9]+$ ]]; then
+    log "#$PR: found comment $id after a failed POST"
+  else
+    echo "::warning::#$PR report delivery uncertain ($receipt). Check comments before resending." >&2
+  fi
+  break
 done
 # Closed only when every file was turned away for a reason of its own: never after a refused push, a moved head, or a
 # checker fault, which a maintainer can retry. TOO_SLOW (above) deliberately overrides the fault rule: its faults are
