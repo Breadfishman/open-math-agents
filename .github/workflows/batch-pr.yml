@@ -265,6 +265,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          # Opt in after reserving the batch-retry-state branch for this workflow.
+          BATCH_RETRY_HOLD: ${{ vars.BATCH_RETRY_HOLD || '0' }}
+          BATCH_FC: ${{ steps.fc.outputs.commit }}
           PR: ${{ inputs.pr || '' }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
           CREDIT_ONLY: ${{ inputs.credit_only && '1' || '0' }}
@@ -311,7 +314,7 @@ jobs:
           if [[ -n $SITE_RELEASE ]]; then
             bash tools/site_batch.sh --release "$SITE_RELEASE" 2>&1 | tee batch-report.txt   # a maintainer's release, alone
           elif [[ -n $PR ]]; then
-            bash tools/batch_pr.sh "$PR" 2>&1 | tee batch-report.txt
+            BATCH_RECHECK="$PR" bash tools/batch_pr.sh "$PR" 2>&1 | tee batch-report.txt
           elif [[ $DRY_RUN == 1 ]]; then
             bash tools/batch_pr.sh --queue 2>&1 | tee batch-report.txt    # check and report every open batch, once
           elif [[ $CREDIT_ONLY == 1 ]]; then

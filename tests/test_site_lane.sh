@@ -184,7 +184,7 @@ if [[ \$1 == workflow && \$2 == run ]]; then echo "\$*" >> "$fx/dispatched"; exi
 echo "unexpected gh \$*" >&2; exit 1
 EOF
 runs() { printf '[%s]\n' "$(IFS=,; echo "$*")" > "$fx/runs.json"; }
-run() { printf '{"databaseId": %s, "status": "%s", "displayTitle": "%s"}' "$1" "$2" "$3"; }
+run() { printf '{"databaseId": %s, "status": "%s", "displayTitle": "%s", "createdAt": "%s"}' "$1" "$2" "$3" "$(date -u +%FT%TZ)"; }
 step() { local f=$1; shift; rm -f "$fx/dispatched"; RC=0   # as Actions runs a step: bash -e
   env -u OMA_NO_LOCAL_CHECKS RUNNER_TEMP="$fx/rt" SITE_LANES="site-0 site-1" "$@" bash -e "$fx/wf/$f.sh" > "$fx/out" 2>&1 || RC=$?; }
 dispatched() { cat "$fx/dispatched" 2>/dev/null; }
@@ -416,7 +416,7 @@ runs "$(run 9 in_progress batch-pr)" "$(run 1 in_progress 'batch-pr site lane si
 step next PR=
 (( RC == 0 )) && [[ $(dispatched) == "workflow run batch-pr.yml -R o/r --ref main" ]] || fail "the loop not restarted beside a lane: $(dispatched) ($(cat "$fx/out"))"
 runs "$(run 9 in_progress batch-pr)" "$(run 1 in_progress 'batch-pr site lane site-0')" "$(run 4 queued batch-pr)"
-step next PR=; [[ -z $(dispatched) ]] || fail "the loop restarted while another loop run is queued: $(dispatched)"
+step next PR=; (( RC == 0 )) && [[ -z $(dispatched) ]] || fail "the loop restarted while another loop run is queued: $(dispatched)"
 # a lane whose time ran out starts its next run, unless one of the same lane is queued or running
 echo time > "$fx/rt/lane-end"
 runs "$(run 9 in_progress 'batch-pr site lane site-0')" "$(run 1 in_progress 'batch-pr site lane site-1')" "$(run 3 queued batch-pr)"

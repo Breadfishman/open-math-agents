@@ -63,6 +63,7 @@ echo '{"asOf": "2099-01-01T00:00:00Z", "earliest": {}}' > "$fx/order.json"; expo
 echo '{"earliest": {}}' > "$fx/receipts.json"; export BATCH_RECEIPTS_FILE="$fx/receipts.json"   # the site's queue: no receipts
 
 setup() {  # main: statements/old.lean, statements/s2.lean, a stub credit; PR 7 head: the batch
+  rm -f "$fx/bc.last-push"   # new origin, independent push clock
   rm -rf "$fx/origin.git" "$fx/seed" "$fx/ws" "$fx/bc" "$fx/comment.json" "$fx/closed" "$fx/credits.log" "$fx/pending"
   git init -q --bare -b main "$fx/origin.git"
   git init -q -b main "$fx/seed"
@@ -233,7 +234,7 @@ jq -r .body "$fx/comment.json" | grep -qF 'none merged: its checks need more tim
 # (the same, the pull request's head changed meanwhile: not closed unseen; left open, no comment)
 setup; main0=$(git --git-dir="$fx/origin.git" rev-parse main)
 dl=$(( $(date +%s) + 45 ))
-sed -i "s/ < [0-9]* ));/ < $(( dl - 29 )) ));/" "$fx/slow-reject.sh"
+sed -i.bak "s/ < [0-9]* ));/ < $(( dl - 29 )) ));/" "$fx/slow-reject.sh"
 rc=0; SLOW_MOVE_HEAD=1 CHECK="$fx/slow-reject.sh" BATCH_CHECK_MAX=30 BATCH_FULL_WINDOW=40 BATCH_PR_DEADLINE=$dl run || rc=$?
 [[ $rc == 1 && ! -e $fx/comment.json && ! -e $fx/closed ]] && grep -q '#7: no file accepted before the run.s limit, and it changed while it was checked: left open' "$fx/err" ||
   fail "too slow, head moved: rc $rc: $(tail -3 "$fx/err")"

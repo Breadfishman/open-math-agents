@@ -234,6 +234,12 @@ case "${1:-}" in
         rm -rf "$BC.$n"; rc=0
         after=${BATCH_DEADLINE_AFTER_LOOP:-4200}; [[ $after =~ ^[0-9]{1,6}$ ]] || after=4200
         BC="$BC.$n" BATCH_DEFER=1 BATCH_PR_DEADLINE=$(( end + 10#$after )) bash "$0" "$n" || rc=$?
+        if (( rc == 11 )); then  # already held: another batch by this author can still go
+          [[ -z ${author:-} ]] || unset 'this_pass[${author,,}]'
+          if (( isblk )); then blk_taken=$(( blk_taken - 1 )); else ord_taken=$(( ord_taken - 1 )); fi
+          did=$(( blk_taken + ord_taken > 0 ))
+          continue
+        fi
         (( rc == 4 )) || blk_done[$n]=1   # (first once per run, unless the site could not be read: exit 4)
         if (( rc == 10 )); then group+=("$n"); (( group_since )) || group_since=$(date +%s); fi   # checked: lands with the group
         if (( ${#group[@]} >= ${BATCH_GROUP_MAX:-8} )) || { (( ${#group[@]} )) && (( $(date +%s) - group_since >= ${BATCH_GROUP_WAIT:-300} )); }; then
@@ -392,7 +398,14 @@ AUTHOR=$(jq -r .user.login "$BC/pr.json"); TITLE=$(jq -r .title "$BC/pr.json")
 [[ $TITLE =~ ^[[:space:]]*\[[Bb][Aa][Tt][Cc][Hh]\] ]] || die "#$PR is not titled [batch] ..." 3
 
 # --- the files -------------------------------------------------------------------------------------------------------
-"${G[@]}" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" "+refs/pull/$PR/head:refs/batch/head" ||
+# Include the optional state branch in the existing fetch. A wildcard permits
+# first use (no branch yet). Never mistake a previous pass's ref for a fresh read.
+retry_refs=()
+if [[ ${BATCH_RETRY_HOLD:-0} == 1 ]] && (( ! DRY_RUN && ! CREDIT_ONLY )); then
+  "${G[@]}" update-ref -d refs/batch/retry-state || die "cannot refresh retry state" 11
+  retry_refs=("+refs/heads/batch-retry-state*:refs/batch/retry-state*")
+fi
+"${G[@]}" fetch -q --no-tags origin "+refs/heads/main:refs/batch/main" "+refs/pull/$PR/head:refs/batch/head" "${retry_refs[@]}" ||
   die "cannot fetch main and the pull request's head"
 [[ $("${G[@]}" rev-parse refs/batch/head) == "$HEAD_SHA" ]] || die "the pull request's head moved while it was read" 3
 START=$("${G[@]}" rev-parse refs/batch/main)
@@ -417,6 +430,25 @@ else
       REASON[$i]="not a submission: only new files under proofs/, reductions/ or statements/ (letters, digits, _ . - only), or a shorter version of a proof on main"
     fi
   done
+fi
+
+# Single-file batches only: there is no sibling to land or credit independently.
+guarded=0; retry_mode=initial
+retry() {
+  python3 -I "$ROOT/tools/batch_retry.py" "$BC" "$PR" "$HEAD_SHA" "${PATHS[0]}" "${BLOB[0]}" "$@"
+  local rc=$?
+  # Only an unstarted hold gives the turn back. A newly held result used it.
+  if (( rc == 11 )) && [[ $1 != begin ]]; then exit 0; fi
+  (( rc == 0 || rc == 11 )) || log "::error::#$PR: retry state unavailable or superseded"
+  return "$rc"
+}
+if (( ${#retry_refs[@]} && N == 1 && ! TOO_MANY )) && [[ -z ${VERDICT[0]} ]]; then
+  guarded=1
+  retry_mode=$(retry begin "$CHECK" "$START" "${CHECK_MEM:-}:$(alone_mem):${BATCH_FC:-}") || {
+    rc=$?
+    [[ $rc == 11 && ${BATCH_RECHECK:-} == "$PR" ]] && exit 0
+    exit 11
+  }
 fi
 
 # --- filing order (as the merger: the oldest open pull request for a problem goes first) ------------------------------
@@ -526,12 +558,26 @@ check_one() {  # $1 index, $2 phase tip, $3 "alone" (the runner runs it alone: C
   (( ! NOLOCAL )) || die "#$PR: $nolocal_msg: stopped before a check" 9   # (never reached: refused above)
   [[ ${3:-} == alone ]] && mem=$(alone_mem)
   rm -f "$BC/check.$i.log"   # (log_times: this check's line or none)
+  local -a observer=()
+  if [[ ${guarded:-0} == 1 ]] && (( ! DRY_RUN && ! CREDIT_ONLY )); then
+    rm -f "$BC/evidence.$i.json" "$BC/v.$i.json" || return 1
+    observer=(python3 -I "$ROOT/tools/batch_evidence.py" "$BC/evidence.$i.json"
+              "$HEAD_SHA" "${PATHS[$i]}" "${BLOB[$i]}" "$tip" "${3:-initial}")
+  fi
   tree=$(with_files "$tip" "$i") &&
     commit=$("${G[@]}" -c user.name=batch -c user.email=batch@localhost commit-tree "$tree" -p "$tip" \
-      -m "batch #$PR: ${PATHS[$i]}") || { echo '{"verdict":"fault","reason":"could not build the check commit"}' > "$BC/v.$i.json"; return; }
-  out=$(BC="$BC" WS="$WS" CHECK_MEM="$mem" bash "$CHECK" commit "$BC/w.$i" "$PR" "$commit" 2> "$BC/check.$i.log" | tail -n 1)
+      -m "batch #$PR: ${PATHS[$i]}") || {
+        if [[ ${guarded:-0} == 1 && ${3:-} == alone ]]; then echo '{"verdict":"defer","reason":"could not build the check commit"}'
+        else echo '{"verdict":"fault","reason":"could not build the check commit"}'; fi > "$BC/v.$i.json"
+        return
+      }
+  out=$(BC="$BC" WS="$WS" CHECK_MEM="$mem" "${observer[@]}" bash "$CHECK" commit "$BC/w.$i" "$PR" "$commit" 2> "$BC/check.$i.log" | tail -n 1)
   [[ -n $out ]] || out='{"verdict":"fault","reason":"the checker printed no verdict"}'
   printf '%s\n' "$out" > "$BC/v.$i.json"
+  if (( ${#observer[@]} )); then
+    if [[ -s $BC/evidence.$i.json ]]; then log "check evidence: $(<"$BC/evidence.$i.json")"
+    else log "#$PR: missing attempt evidence for $commit; resource disposition unknown"; fi
+  fi
   rm -rf "$BC/w.$i"
 }
 # What a file's check cost, next to its verdict (as tools/site_batch.sh): the checker's `check times:` line, when the
@@ -580,6 +626,7 @@ if (( ! TOO_MANY && ! CREDIT_ONLY && ! SAVED )); then
         echo '{"verdict":"fault","reason":"not checked: the run reached its time limit first; send it again"}' > "$BC/v.$i.json"
         continue
       fi
+      [[ ${retry_mode:-} != due ]] || continue
       started_any=1; check_one "$i" "$TIP" &
       running=$(( running + 1 ))
       if (( running >= LANES )); then wait -n; running=$(( running - 1 )); fi
@@ -596,15 +643,18 @@ if (( ! TOO_MANY && ! CREDIT_ONLY && ! SAVED )); then
       elif (( LATE )) || ! time_left "$check_max"; then why="the run reached its time limit first"; LATE=1; fi
       if [[ -n $why ]]; then   # its first verdict stands (not merged: it may be sent again)
         log "${PATHS[$i]}: not checked again alone ($why)"
+        if (( guarded )); then retry defer || exit 1; fi
         # (the note first: the report keeps 300 characters of a reason)
         jq -c --arg w "$why" '.reason = ("not checked again alone (" + $w + "; send it again, on its own or in a smaller batch)"
             + (if (.reason // "") == "" then "" else ": " + (.reason | tostring) end))' \
           "$BC/v.$i.json" > "$BC/v.$i.json.n" 2>/dev/null && mv "$BC/v.$i.json.n" "$BC/v.$i.json" || rm -f "$BC/v.$i.json.n"
         continue
       fi
+      if (( guarded )); then retry reserve || exit 1; fi
       log_times "$i"; log "${PATHS[$i]}: again, alone"; t0=$(date +%s); check_one "$i" "$TIP" alone
       dt=$(( $(date +%s) - t0 )); (( dt > 0 )) && alone_used=$(( alone_used + dt ))   # (a clock stepping back adds nothing)
     done
+    if (( guarded )) && [[ -z ${NOT_STARTED[0]:-} ]]; then retry finish || exit 1; fi
     accepted=()
     for i in "${todo[@]}"; do
       VERDICT[$i]=$(jq -r '.verdict // "fault"' "$BC/v.$i.json" 2>/dev/null || echo fault)
@@ -707,7 +757,7 @@ batch_commit() {  # $1 parent: the commit of the landed files on it, the pull re
     commit-tree "$tree" -p "$1" -p "$HEAD_SHA" -m "$msg"
 }
 if (( DEFER && accepted_any && ! DRY_RUN && ! CREDIT_ONLY && ! SAVED )); then
-  declare -p PATHS STATUS KIND VERDICT REASON BLOB N TOO_MANY START HEAD_SHA AUTHOR TITLE MB > "$BC/state.sh" || die "cannot save the checks"
+  declare -p PATHS STATUS KIND VERDICT REASON BLOB N TOO_MANY START HEAD_SHA AUTHOR TITLE MB guarded > "$BC/state.sh" || die "cannot save the checks"
   log "#$PR checked: it lands with the loop's next group"
   exit 10
 fi
@@ -952,7 +1002,13 @@ if (( CLOSE_MOVED )) || [[ -z $MERGED && $CREDIT_ONLY == 0 && $HEAD_MOVED == 0 &
   # (defer: the checker could not read main, tools/batch_check.sh prepare: as a fault, tried again)
   faults=0; for (( i = 0; i < N; i++ )); do [[ ${VERDICT[$i]} == fault || ${VERDICT[$i]} == defer ]] && faults=1; done
   if (( ! faults || CLOSE_MOVED || TOO_SLOW )); then
-    for t in 1 2 3; do timeout 60 gh api -X PATCH "repos/$REPO/pulls/$PR" -f state=closed >/dev/null 2>&1 && break; sleep $(( 10 * t )); done
+    for t in 1 2 3; do
+      if (( ${guarded:-0} )); then
+        (( ! faults )) && head_still_checked || exit 1
+      fi
+      timeout 60 gh api -X PATCH "repos/$REPO/pulls/$PR" -f state=closed >/dev/null 2>&1 && break
+      sleep $(( 10 * t ))
+    done
   fi
 fi
 [[ $PUSH_FAILED == 0 && $HEAD_MOVED == 0 ]]
